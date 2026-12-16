@@ -1,16 +1,11 @@
 """Standalone Native-Resolution Stage II Training & Evaluation Pipeline.
 
-Supports:
-  - convnext_rgb_tile     : Pure RGB ConvNeXt-Tiny on canonical <=1536 local crops (no VLM prior)
-  - convnext_film_whole   : Stage-1 1024x1024 Whole-Face ConvNeXt-Tiny + RGB+CLAHE + 5ch VLM FiLM + Prior Dropout
-  - convnext_film_tile    : Stage-2 Dedicated Local <=1536 ConvNeXt-Tiny + RGB+CLAHE + 5ch VLM FiLM + Prior Dropout
-  - convnext_film_cascade : Stage-2 Whole-to-Local Cascade (+ 1ch Stage-1 P_global FiLM + Anti-Copy Degradation)
-  - resnet34_rgb_tile     : Classic ResNet34 U-Net pure RGB baseline on canonical <=1536 tiles
-  - resnet34_film_tile    : Classic ResNet34 U-Net + 5ch VLM FiLM baseline on canonical <=1536 tiles
+The main global and local variants are swin_base_film_whole and
+convnext_film_hetero_cascade. The --stage1-ckpt option refers to the global
+branch checkpoint within Stage II. Stage I spatial priors are read from CSV paths.
 
-Strictly reads prepared train/val manifests (zero test leakage during training and calibration
-unless explicitly invoked via --eval-test-locked --allow-test-eval on a finished checkpoint).
-Evaluates strictly on 100% native-resolution expert masks using exact implementation_v2/stitched_metrics_v2.py.
+Training and threshold calibration use the train and validation manifests.
+For held-out folds, use scripts/run_tunnel_cv.py.
 """
 from __future__ import annotations
 
@@ -72,7 +67,7 @@ from models_v2 import DoubleConv, build_model as build_v2_model  # noqa: E402
 import stitched_metrics_v2 as metrics  # noqa: E402
 
 
-PROJECT = CODE_DIR.parent
+PROJECT = CODE_DIR.parent.parent
 PREPARED_DEFAULT = PROJECT / "outputs/prepared"
 SOURCE_DEFAULT: Path | None = None
 
@@ -114,7 +109,7 @@ class ConvNeXtWholeCLAHEFiLMNet(nn.Module):
         self.is_whole = True
         self.core = ConvNeXtLocalFiLMNet(
             "convnext_film_tile", weights_path, use_clahe=use_clahe,
-            stochastic_depth_prob=drop_path, use_aspp=use_aspp, backbone=backbone, img_size=img_size,
+            stochastic_depth_prob=drop_path, use_aspp=use_aspp, backbone=backbone, img_size=img_size, pretrained=pretrained,
         )
 
     def forward(self, rgb, prior, clahe=None, p_global=None, return_aux: bool = False):
@@ -145,7 +140,7 @@ class ConvNeXtRGBLocalNet(nn.Module):
         self.register_buffer("rgb_mean", torch.tensor((0.485, 0.456, 0.406))[None, :, None, None], persistent=False)
         self.register_buffer("rgb_std", torch.tensor((0.229, 0.224, 0.225))[None, :, None, None], persistent=False)
         self.encoder, self.is_timm_encoder, self.enc_channels, self.is_nhwc_encoder = build_convnext_encoder(
-            backbone=backbone, weights_path=weights_path, use_clahe=False, drop_path=drop_path,
+            backbone=backbone, weights_path=weights_path, use_clahe=False, drop_path=drop_path, pretrained=pretrained,
         )
         c1, c2, c3, c4 = self.enc_channels
         self.aspp = ASPPLite(c4, min(256, c4 // 4)) if self.use_aspp else nn.Identity()
@@ -226,6 +221,7 @@ def build_stage2_model(
     use_aspp: bool = True,
     backbone: str = "convnextv2_tiny.fcmae_ft_in22k_in1k",
     whole_size: int = 1024,
+    pretrained: bool = True,
 ) -> nn.Module:
     if variant not in STAGE2_VARIANTS:
         raise ValueError(f"Unsupported variant: {variant}")
@@ -236,19 +232,19 @@ def build_stage2_model(
     eff_backbone = SWIN_BASE_BACKBONE if variant == "swin_base_film_whole" else backbone
     weights_path = (
         resolve_baseline_weights("convnext_tiny_unet", source_root)
-        if eff_backbone in ("convnext_tiny_in1k", "torchvision_convnext_tiny")
+        if pretrained and eff_backbone in ("convnext_tiny_in1k", "torchvision_convnext_tiny")
         else None
     )
     if variant == "convnext_rgb_tile":
-        return ConvNeXtRGBLocalNet(weights_path, drop_path=drop_path, use_aspp=use_aspp, backbone=eff_backbone)
+        return ConvNeXtRGBLocalNet(weights_path, drop_path=drop_path, use_aspp=use_aspp, backbone=eff_backbone, pretrained=pretrained)
     if variant in ("convnext_film_whole", "swin_base_film_whole"):
         return ConvNeXtWholeCLAHEFiLMNet(
             weights_path, use_clahe=use_clahe, drop_path=drop_path,
-            use_aspp=use_aspp, backbone=eff_backbone, img_size=whole_size,
+            use_aspp=use_aspp, backbone=eff_backbone, img_size=whole_size, pretrained=pretrained,
         )
     m = ConvNeXtLocalFiLMNet(
         variant, weights_path, use_clahe=use_clahe, stochastic_depth_prob=drop_path,
-        use_aspp=use_aspp, backbone=eff_backbone,
+        use_aspp=use_aspp, backbone=eff_backbone, pretrained=pretrained,
     )
     m.use_prior = True
     m.is_whole = False
@@ -342,27 +338,34 @@ class ModelEMA:
 # =============================================================================
 def load_prepared_split(prepared_dir: Path, split: str, *, allow_test: bool = False) -> list[dict]:
     if split == "test" and not allow_test:
-        raise ValueError("Refusing to load 'test' split without explicit --allow-test-eval.")
+        raise ValueError("Refusing to load 'test' split without allow_test=True.")
     if split not in ("train", "val", "test"):
         raise ValueError(f"Invalid split: {split!r}")
     man = prepared_dir / f"manifest_{split}.csv"
     if not man.exists():
-        raise FileNotFoundError(f"Missing prepared manifest: {man}. Run prepare_open_benchmarks.py first.")
+        raise FileNotFoundError(f"Missing prepared manifest: {man}. Supply CSVs as described in the README.")
     photos = []
     with man.open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
+            for k in ("image_path", "mask_path", "prior_path"):
+                if not r.get(k, "").strip():
+                    raise ValueError(f"Missing {k} in {man}")
+                r[k] = man.parent / r[k]
             with Image.open(r["image_path"]) as im:
                 try:
                     im.seek(0)
                 except EOFError:
                     pass
                 rgb = np.array(im.convert("RGB"), copy=True)
-            mask = (np.array(Image.open(r["mask_path"]), copy=True) > 0).astype(np.uint8)
+            with Image.open(r["mask_path"]) as img:
+                mask = (np.array(img.convert("L"), copy=True) > 0).astype(np.uint8)
+            if mask.shape != rgb.shape[:2]:
+                raise ValueError(f"Mask size differs from the original image for {r['sample_id']}")
             with np.load(r["prior_path"], allow_pickle=False) as z:
                 priors = z["priors"].astype(np.float32)  # [5, Hc, Wc]
             photos.append({
                 "source_id": r["sample_id"],
-                "source_project": r.get("source_project", "未知工程"),
+                "source_project": r.get("source_project", "custom"),
                 "orig_w": rgb.shape[1],
                 "orig_h": rgb.shape[0],
                 "rgb_orig": rgb,
@@ -705,7 +708,7 @@ def ensure_stage1_cache(
         s1_backbone = str(ckpt.get("backbone", SWIN_BASE_BACKBONE if s1_variant == "swin_base_film_whole" else "convnext_tiny_in1k"))
         s1 = build_stage2_model(
             s1_variant, source_root, use_clahe=use_clahe, drop_path=0.0,
-            use_aspp=use_aspp, backbone=s1_backbone, whole_size=whole_size,
+            use_aspp=use_aspp, backbone=s1_backbone, whole_size=whole_size, pretrained=False,
         ).to(device)
         s1.load_state_dict(ckpt["model_state"])
         s1.eval()

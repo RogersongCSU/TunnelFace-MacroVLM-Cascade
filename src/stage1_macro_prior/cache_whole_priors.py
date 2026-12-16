@@ -41,8 +41,8 @@ def collect_inputs(input_path: Path, data_root: Path | None = None) -> list[tupl
             for row in csv.DictReader(f):
                 sid = (row.get("sample_id") or row.get("source_id") or Path(row["image_path"]).stem).strip()
                 img_p = Path(row["image_path"])
-                if not img_p.is_absolute() and data_root is not None:
-                    img_p = data_root / img_p
+                if not img_p.is_absolute():
+                    img_p = (data_root or input_path.parent) / img_p
                 items.append((sid, img_p))
         return items
     if input_path.is_dir():
@@ -64,9 +64,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--domain", default="tunnel_face", choices=tuple(DOMAIN_PROMPTS.keys()))
     ap.add_argument(
         "--engine",
-        default="domain",
-        choices=("domain", "tunnel_exact"),
-        help="`tunnel_exact` runs full-raster p1_prompts (P1Engine); `domain` runs generalized DomainMacroPriorEngine.",
+        default="auto",
+        choices=("auto", "domain", "tunnel_exact"),
+        help="Auto uses native-grid tunnel prompts for tunnel_face and domain prompts elsewhere.",
     )
     ap.add_argument("--clipseg-source", type=str, default=None, help="HF repo ID or local CLIPSeg directory.")
     ap.add_argument("--sam2-checkpoint", type=Path, default=None, help="Path to sam2_hiera_large.pt or SAM 2 asset dir.")
@@ -75,7 +75,21 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.engine == "auto":
+        args.engine = "tunnel_exact" if args.domain == "tunnel_face" else "domain"
+    if args.engine == "tunnel_exact" and args.domain != "tunnel_face":
+        ap.error("--engine tunnel_exact requires --domain tunnel_face")
+    cache_spec = dict(engine=args.engine, domain=args.domain, sam2_enabled=not args.no_sam2)
     items = collect_inputs(args.input, args.data_root)
+    if not items:
+        ap.error("No images found in input")
+    seen = set()
+    for sid, image in items:
+        if not sid or sid in {".", ".."} or any(c in sid for c in "/\\:") or sid.casefold() in seen:
+            ap.error(f"Expected unique, filename-safe sample IDs, got {sid!r}")
+        seen.add(sid.casefold())
+        if not image.is_file():
+            ap.error(f"Input image not found: {image}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.engine == "tunnel_exact":
@@ -100,6 +114,9 @@ def main(argv: list[str] | None = None) -> None:
         if out_npz.is_file() and not args.overwrite:
             with np.load(out_npz, allow_pickle=False) as z:
                 m = json.loads(str(z["metadata"]))
+            if any(m.get(k) != v for k, v in cache_spec.items()):
+                raise ValueError(f"Cache settings missing or incompatible in {out_npz.name}. "
+                                 "Choose a new output directory or use --overwrite to rebuild.")
             w_sam_list.append(float(m.get("w_sam", 0.0)))
             continue
         with Image.open(img_path) as im:
@@ -108,6 +125,7 @@ def main(argv: list[str] | None = None) -> None:
             priors, meta, _ = engine.predict(rgb, return_qa=False)
         else:
             priors, meta = engine.predict(rgb)
+        meta.update(cache_spec)
         np.savez_compressed(out_npz, priors=priors, metadata=json.dumps(meta, ensure_ascii=False))
         w_sam_list.append(float(meta.get("w_sam", 0.0)))
         print(

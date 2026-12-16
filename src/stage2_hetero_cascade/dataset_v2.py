@@ -22,7 +22,7 @@ from torch.utils.data import Dataset, Sampler
 
 if __package__:
     from .models_v2 import RGB_VARIANTS, VARIANTS
-    from .p1_geometry import cache_size, slice_whole_prior_for_tile
+    from ..stage1_macro_prior.p1_geometry import cache_size, slice_whole_prior_for_tile
 else:
     from models_v2 import RGB_VARIANTS, VARIANTS
     from p1_geometry import cache_size, slice_whole_prior_for_tile
@@ -30,7 +30,7 @@ else:
 
 CHANNEL_NAMES = ["rock_face_t1", "arch_lining_t1", "floor_rubble_t1", "machinery_t1",
                  "sam2_rock_prior"]
-BUNDLE = "annotation_tiles_512_20261202"
+BUNDLE = "annotation_tiles_512"
 SPLITS = {"train", "val"}
 GEOMETRY = ("x0", "y0", "x1", "y1", "source_width", "source_height", "width", "height")
 

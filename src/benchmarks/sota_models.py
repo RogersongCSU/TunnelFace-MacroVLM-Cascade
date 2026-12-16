@@ -328,7 +328,7 @@ class VLMHardCropConvNeXtBaseline(nn.Module):
         self.use_global_cond = False
         self.is_whole = False
         self.roi_thr = float(roi_thr)
-        self.core = ConvNeXtRGBLocalNet(None, drop_path=drop_path, use_aspp=True, backbone=CNXV2_BACKBONE)
+        self.core = ConvNeXtRGBLocalNet(None, drop_path=drop_path, use_aspp=True, backbone=CNXV2_BACKBONE, pretrained=pretrained)
 
     def forward(self, rgb, prior=None, clahe=None, p_global=None, return_aux: bool = False):
         if prior is not None:
@@ -356,7 +356,7 @@ class VLMHardCropConvNeXtBaseline(nn.Module):
 class ProposedNoPriorWholeNet(nn.Module):
     """Stage II-A Swin-Base + Zero-Init CLAHE + ASPP-Lite (no VLM FiLM, for close-up benchmarks like DeepCrack)."""
 
-    def __init__(self, img_size: int = 512, drop_path: float = 0.25, use_clahe: bool = True):
+    def __init__(self, img_size: int = 512, drop_path: float = 0.25, use_clahe: bool = True, pretrained: bool = True):
         super().__init__()
         self.variant = "swin_base_whole_rgb"
         self.use_clahe = use_clahe
@@ -366,7 +366,7 @@ class ProposedNoPriorWholeNet(nn.Module):
         self.core = ConvNeXtLocalFiLMNet(
             "convnext_film_tile", None, use_clahe=use_clahe,
             stochastic_depth_prob=drop_path, use_aspp=True,
-            backbone=SWIN_BASE_BACKBONE, img_size=img_size,
+            backbone=SWIN_BASE_BACKBONE, img_size=img_size, pretrained=pretrained,
         )
         # Freeze unused VLM FiLM parameters so parameter count & gradients reflect pure no-prior mode
         for attr in ("film3", "film2", "film1"):
@@ -386,7 +386,7 @@ class ProposedNoPriorWholeNet(nn.Module):
 class ProposedNoPriorCascadeNet(nn.Module):
     """Stage II-B ConvNeXt-V2 Local Cascade receiving Stage II-A Swin-Base P_global via Glob-FiLM (no VLM prior)."""
 
-    def __init__(self, drop_path: float = 0.25, use_clahe: bool = True):
+    def __init__(self, drop_path: float = 0.25, use_clahe: bool = True, pretrained: bool = True):
         super().__init__()
         self.variant = "hetero_cascade_noprior"
         self.use_clahe = use_clahe
@@ -396,7 +396,7 @@ class ProposedNoPriorCascadeNet(nn.Module):
         self.core = ConvNeXtLocalFiLMNet(
             "convnext_film_hetero_cascade", None, use_clahe=use_clahe,
             stochastic_depth_prob=drop_path, use_aspp=True,
-            backbone=CNXV2_BACKBONE,
+            backbone=CNXV2_BACKBONE, pretrained=pretrained,
         )
         for attr in ("film3", "film2", "film1"):
             m = getattr(self.core, attr, None)
@@ -658,18 +658,18 @@ def build_cacie_model(
     if variant == "cnxv2_local_rgb":
         return ConvNeXtRGBLocalNet(None, drop_path=drop_path, use_aspp=True, backbone=CNXV2_BACKBONE, pretrained=pretrained)
     if variant == "swin_base_whole_rgb":
-        return ProposedNoPriorWholeNet(img_size=whole_size, drop_path=drop_path, use_clahe=True)
+        return ProposedNoPriorWholeNet(img_size=whole_size, drop_path=drop_path, use_clahe=True, pretrained=pretrained)
     if variant == "swin_base_whole_vlm":
         return ConvNeXtWholeCLAHEFiLMNet(
             None, use_clahe=True, drop_path=drop_path, use_aspp=True,
             backbone=SWIN_BASE_BACKBONE, img_size=whole_size, pretrained=pretrained,
         )
     if variant == "hetero_cascade_noprior":
-        return ProposedNoPriorCascadeNet(drop_path=drop_path, use_clahe=True)
+        return ProposedNoPriorCascadeNet(drop_path=drop_path, use_clahe=True, pretrained=pretrained)
     if variant == "hetero_cascade_vlm":
         m = ConvNeXtLocalFiLMNet(
             "convnext_film_hetero_cascade", None, use_clahe=True,
-            stochastic_depth_prob=drop_path, use_aspp=True, backbone=CNXV2_BACKBONE,
+            stochastic_depth_prob=drop_path, use_aspp=True, backbone=CNXV2_BACKBONE, pretrained=pretrained,
         )
         m.use_prior = True
         m.is_whole = False

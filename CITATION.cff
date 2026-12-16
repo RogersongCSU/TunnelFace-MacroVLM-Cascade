@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "Please cite this software when using the implementation or the supplied benchmark splits."
+type: software
+title: "MVL-CasNet: Vision-Language Priors for Fracture Segmentation and 2D Geological Mapping of Drill-and-Blast Tunnel Faces"
+version: "1.0.0"
+authors:
+  - family-names: Song
+    given-names: Renjie
+  - family-names: Wu
+    given-names: Yimin
+  - family-names: Fu
+    given-names: Helin
+  - family-names: Zhang
+    given-names: Zhicheng
+  - family-names: Zhuang
+    given-names: Guangzheng
+  - family-names: Wan
+    given-names: Changming
+repository-code: "https://github.com/RogersongCSU/TunnelFace-MacroVLM-Cascade"
+license: MIT

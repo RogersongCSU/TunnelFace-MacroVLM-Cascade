@@ -1,23 +1,4 @@
-"""Decoupled Whole-to-Local Prior-Conditioned ConvNeXt-Tiny FiLM Cascade (v4).
-
-Addresses the exact findings from the v3 dual-scale benchmark & visual autopsy:
-  1. Decouples Global (1024x1024 Whole-Face + 5ch VLM FiLM) and Local (<=1536
-     canonical 512x512 crops) into TWO dedicated ConvNeXt-Tiny encoders,
-     eliminating the shared-encoder scale gradient conflict seen in v3 dual.
-  2. Adds a zero-initialized 4th input channel (CLAHE local luminance contrast)
-     alongside pretrained RGB so low-contrast wet or blue-cast blasted faces
-     expose faint shear bands without perturbing ImageNet stem weights at init.
-  3. Supports two clean Stage-2 variants:
-       - convnext_film_tile    : Dedicated local ConvNeXt + RGB+CLAHE + 5ch VLM FiLM
-                                 + Prior Dropout (zero Stage-1 training dependence).
-       - convnext_film_cascade : Dedicated local ConvNeXt + RGB+CLAHE + 5ch VLM FiLM
-                                 + 1ch Stage-1 P_global FiLM with strong anti-copy
-                                 out-of-sample degradation regularization.
-  4. Automatically evaluates BOTH standalone Stage-2 (RAW thr=0.50 via unmodified
-     evaluate_stitched_v2.py) AND Decoupled Whole+Local Fusion (via unmodified
-     evaluate_stitched_v2.py), plus zero-disk-write in-RAM threshold calibration
-     strictly on val(20). Never touches test or quarantine.
-"""
+"""Local encoder, decoder, photometric augmentation and sampling for the cascade."""
 from __future__ import annotations
 
 from pathlib import Path as _Path
@@ -55,32 +36,13 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from baselines_v2 import resolve_baseline_weights  # noqa: E402
-from dualscale_v3 import (  # noqa: E402
-    ConvNeXtDualScaleFiLMNet,
-    FastDualScaleLoss,
-    PRED_COLUMNS,
-    ResidualSpatialFiLM,
-    canonical_resize_size,
-    export_canonical_val_predictions,
-    fast_signed_distance_map,
-    load_split_photos,
-    precache_val_views,
-    predict_whole_photo_prob as predict_v3_whole_prob,
-    run_stitched_eval,
-    seed_all,
-    _gaussian_weight_2d,
-)
-from models_v2 import DoubleConv  # noqa: E402
-import stitched_metrics_v2 as metrics  # noqa: E402
 
 
-PROJECT = CODE_DIR.parent
-SOURCE_DEFAULT: Path | None = None
-CACHE_DEFAULT = PROJECT / "outputs/p1_whole_priors/cache"
-MASK_DEFAULT = PROJECT / "outputs/returned_trainval"
-RECORDS_DEFAULT = MASK_DEFAULT / "records.csv"
-DEFAULT_STAGE1_CKPT = PROJECT / "outputs/dualscale_v3_val/convnext_film_whole__wbce_dice_sdm__s42/train/best.pt"
+
+from dualscale_v3 import (ResidualSpatialFiLM, canonical_resize_size, fast_signed_distance_map,
+                          _gaussian_weight_2d)
+from models_v2 import DoubleConv
+import stitched_metrics_v2 as metrics
 
 V4_VARIANTS = (
     "convnext_film_tile",            # Dedicated local ConvNeXt-V2 + RGB+CLAHE + 5ch VLM FiLM + Prior Dropout
@@ -90,7 +52,7 @@ V4_VARIANTS = (
 
 
 # =============================================================================
-# CLAHE Local Contrast Channel & Dataset Fingerprint
+# CLAHE Local Contrast Channel
 # =============================================================================
 def compute_clahe_luminance(rgb_u8: np.ndarray, clip_limit: float = 2.5, grid_size: int = 8) -> np.ndarray:
     """Compute local-contrast-enhanced luminance [H, W] float32 in [0, 1] for low-contrast wet rock faces."""
@@ -98,91 +60,6 @@ def compute_clahe_luminance(rgb_u8: np.ndarray, clip_limit: float = 2.5, grid_si
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(grid_size, grid_size))
     l_enh = clahe.apply(lab[:, :, 0])
     return (l_enh.astype(np.float32) / 255.0)
-
-
-def compute_mask_fingerprint(mask_root: Path) -> str:
-    """Fast deterministic fingerprint over train/val masks so Stage-1 cache auto-refreshes if user edits masks."""
-    h = hashlib.sha256()
-    for split in ("train", "val"):
-        mdir = mask_root / "whole_masks" / split
-        if not mdir.exists():
-            continue
-        for p in sorted(mdir.glob("*.png")):
-            st = p.stat()
-            h.update(f"{split}/{p.name}:{st.st_size}:{int(st.st_mtime)}|".encode("utf-8"))
-    return h.hexdigest()[:16]
-
-
-# =============================================================================
-# Stage-1 Global Probability Cache (Compact uint8 [0..255] -> ~35 MB total!)
-# =============================================================================
-@torch.inference_mode()
-def ensure_stage1_global_probs(
-    stage1_ckpt: Path,
-    train_photos: list[dict],
-    val_photos: list[dict],
-    cache_dir: Path,
-    device: torch.device,
-    *,
-    source_root: Path,
-    whole_size: int = 1024,
-) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Load or generate Stage-1 whole-face probability maps (4x TTA) in compact uint8 format."""
-    if not stage1_ckpt.exists():
-        raise FileNotFoundError(
-            f"Stage-1 whole-face checkpoint not found: {stage1_ckpt}\n"
-            "Run PRESET='dualscale_v3_val' (or train convnext_film_whole) first, or pass --stage1-ckpt."
-        )
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_sig = f"{stage1_ckpt.resolve()}:{stage1_ckpt.stat().st_size}:{int(stage1_ckpt.stat().st_mtime)}:{whole_size}"
-    sig_file = cache_dir / "stage1_signature.txt"
-    need_gen = (not sig_file.exists()) or (sig_file.read_text(encoding="utf-8").strip() != ckpt_sig)
-
-    all_splits = (("train", train_photos), ("val", val_photos))
-    if not need_gen:
-        for sp, photos in all_splits:
-            for ph in photos:
-                if not (cache_dir / sp / f"{ph['source_id']}.png").exists():
-                    need_gen = True
-                    break
-
-    if need_gen:
-        print(f"[v4] Generating Stage-1 whole-face P_global cache from {stage1_ckpt.name} (4x TTA)...", flush=True)
-        weights_path = resolve_baseline_weights("convnext_tiny_unet", source_root)
-        s1_model = ConvNeXtDualScaleFiLMNet("convnext_film_whole", weights_path).to(device)
-        ckpt = torch.load(stage1_ckpt, map_location="cpu", weights_only=True)
-        s1_model.load_state_dict(ckpt["model_state"])
-        s1_model.eval()
-
-        for sp, photos in all_splits:
-            sp_dir = cache_dir / sp
-            sp_dir.mkdir(parents=True, exist_ok=True)
-            for ph in photos:
-                prob_native, _, _ = predict_v3_whole_prob(
-                    s1_model, ph, device, whole_size=whole_size, use_tta=True,
-                )
-                # Store at canonical <=1024 long side as lossless PNG (~0.4 MB each -> ~30 MB total)
-                cw, ch = canonical_resize_size(ph["orig_w"], ph["orig_h"], whole_size)
-                prob_s = prob_native if (cw, ch) == (ph["orig_w"], ph["orig_h"]) else cv2.resize(
-                    prob_native, (cw, ch), interpolation=cv2.INTER_AREA
-                )
-                u8 = np.clip(np.round(prob_s * 255.0), 0, 255).astype(np.uint8)
-                Image.fromarray(u8, mode="L").save(sp_dir / f"{ph['source_id']}.png")
-
-        del s1_model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        sig_file.write_text(ckpt_sig, encoding="utf-8")
-        print(f"[v4] Stage-1 P_global cache ready at {cache_dir}", flush=True)
-
-    train_p, val_p = {}, {}
-    for sp, photos, dst in (("train", train_photos, train_p), ("val", val_photos, val_p)):
-        for ph in photos:
-            sid = ph["source_id"]
-            u8 = np.array(Image.open(cache_dir / sp / f"{sid}.png"), copy=True)
-            dst[sid] = u8.astype(np.float32) / 255.0
-    return train_p, val_p
-
 
 def apply_tunnel_photometric_aug(
     rgb_t: torch.Tensor,
@@ -389,6 +266,7 @@ class ConvNeXtLocalFiLMNet(nn.Module):
         use_aspp: bool = True,
         backbone: str = "convnextv2_tiny.fcmae_ft_in22k_in1k",
         img_size: int = 1024,
+        pretrained: bool = True,
     ):
         super().__init__()
         if variant not in V4_VARIANTS:
@@ -404,7 +282,7 @@ class ConvNeXtLocalFiLMNet(nn.Module):
 
         self.encoder, self.is_timm_encoder, self.enc_channels, self.is_nhwc_encoder = build_convnext_encoder(
             backbone=backbone, weights_path=weights_path, use_clahe=use_clahe,
-            drop_path=stochastic_depth_prob, img_size=img_size,
+            drop_path=stochastic_depth_prob, img_size=img_size, pretrained=pretrained,
         )
         c1, c2, c3, c4 = self.enc_channels
         self.aspp = ASPPLite(c4, min(256, c4 // 4)) if self.use_aspp else nn.Identity()
@@ -678,10 +556,6 @@ class LocalCascadeDataset(Dataset):
             sample["p_global"] = self._flip_rot(torch.from_numpy(pg_deg[None]).float(), fh, fv, k90)
         return sample
 
-
-# =============================================================================
-# Fast Batched Sliding-Window Inference + In-RAM Val Calibration & Fusion
-# =============================================================================
 def precache_v4_val(val_photos: list[dict], val_global_probs: dict[str, np.ndarray], canon_max_long: int) -> None:
     for ph in val_photos:
         sid = ph["source_id"]
@@ -852,287 +726,3 @@ def inram_calibrate_threshold(
     # Pick balanced best threshold by (macro_iou + 0.5 * cl_10pct_macro)
     best = max(curve, key=lambda r: r["macro_iou"] + 0.5 * r["cl_10pct_macro"])
     return best, curve
-
-
-# =============================================================================
-# Main Train + Official Stitched Eval + Automatic Decoupled Fusion Pipeline
-# =============================================================================
-def _f(v, spec: str) -> str:
-    return "N/A" if v is None else format(float(v), spec)
-
-
-def _brief(ev: dict, tag: str) -> str:
-    ov = ev["overall"]
-    pm = ov["pixel_macro"]
-    cl = ov["centerline"]["matches"]
-    nr = ov["proxy_regions"]["nonrock"]["fp_per_background_pixel"]
-    nr_pm = (nr * 1000.0) if nr is not None else None
-    eg = ov["geology_fidelity"]["photo_macro"]["e_geo"]
-    return (
-        f"[{tag}] MacIoU={_f(pm['iou'], '.4f')} Dice={_f(pm['dice'], '.4f')} "
-        f"(P={_f(pm['precision'], '.3f')} R={_f(pm['recall'], '.3f')}) | "
-        f"CL0.5={_f(cl['0.5pct_diag']['photo_macro']['f1'], '.4f')} "
-        f"CL1.0_Mac={_f(cl['1.0pct_diag']['photo_macro']['f1'], '.4f')} "
-        f"CL1.0_Mic={_f(cl['1.0pct_diag']['micro']['f1'], '.4f')} | "
-        f"NR_FP={_f(nr_pm, '.3f')}‰ E_geo={_f(eg, '.3f')}"
-    )
-
-
-def run_v4_experiment(args: argparse.Namespace) -> dict:
-    seed_all(args.seed)
-    dev = torch.device(args.device)
-    out_root = Path(args.output_dir)
-    train_dir = out_root / "train"
-    train_dir.mkdir(parents=True, exist_ok=True)
-
-    print(
-        f"[v4] Loading train(58) & val(20) into RAM "
-        f"(variant={args.variant}, clahe={not args.no_clahe}, loss={args.loss}, ep={args.epochs}, bs={args.batch_size})...",
-        flush=True,
-    )
-    train_photos = load_split_photos(args.records, args.source_root, args.mask_root, args.cache_root, "train")
-    val_photos = load_split_photos(args.records, args.source_root, args.mask_root, args.cache_root, "val")
-
-    stage1_cache = args.stage1_cache_dir or (out_root.parent / "_stage1_global_cache")
-    train_pg, val_pg = ensure_stage1_global_probs(
-        args.stage1_ckpt, train_photos, val_photos, stage1_cache, dev,
-        source_root=args.source_root, whole_size=args.whole_size,
-    )
-    precache_v4_val(val_photos, val_pg, args.canon_max_long)
-
-    use_global_cond = (args.variant == "convnext_film_cascade")
-    ds = LocalCascadeDataset(
-        train_photos, train_pg if use_global_cond else None,
-        use_global_cond=use_global_cond,
-        samples_per_photo=args.samples_per_photo,
-        crop_size=512,
-        canon_max_long=args.canon_max_long,
-        prior_dropout_p=args.prior_dropout,
-        global_dropout_p=args.global_dropout,
-        seed=args.seed,
-    )
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=(dev.type == "cuda"))
-
-    weights_path = resolve_baseline_weights("convnext_tiny_unet", args.source_root)
-    model = ConvNeXtLocalFiLMNet(args.variant, weights_path, use_clahe=(not args.no_clahe)).to(dev)
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[v4] Model built: {args.variant} | trainable params = {n_params:,} | weights = {weights_path.name}", flush=True)
-
-    enc_params, dec_params = [], []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        (enc_params if name.startswith("encoder.") else dec_params).append(p)
-    opt = torch.optim.AdamW([
-        {"params": enc_params, "lr": args.lr * 0.5},
-        {"params": dec_params, "lr": args.lr},
-    ], weight_decay=args.weight_decay)
-
-    total_steps = args.epochs * len(loader)
-    warmup_steps = min(total_steps // 10, max(10, len(loader) * 2))
-
-    def lr_scale(step: int) -> float:
-        if step < warmup_steps:
-            return (step + 1) / max(1, warmup_steps)
-        prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_scale)
-    criterion = FastDualScaleLoss(
-        loss=args.loss,
-        pos_weight=args.pos_weight,
-        boundary_weight=args.boundary_weight,
-        cldice_weight=args.cldice_weight,
-        skeleton_iterations=12,
-    )
-
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-
-    best_iou = -1.0
-    best_ep = 0
-    history = []
-    t_start = time.monotonic()
-    updates = 0
-
-    for ep in range(1, args.epochs + 1):
-        ds.set_epoch(ep)
-        model.train()
-        ep_loss = 0.0
-        n_samples = 0
-        for batch in loader:
-            rgb = batch["rgb"].to(dev, non_blocking=True)
-            clahe = batch["clahe"].to(dev, non_blocking=True)
-            mask = batch["mask"].to(dev, non_blocking=True)
-            valid = batch["valid"].to(dev, non_blocking=True)
-            phi = batch["phi"].to(dev, non_blocking=True)
-            pri = batch["prior"].to(dev, non_blocking=True)
-            pg = batch["p_global"].to(dev, non_blocking=True) if use_global_cond else None
-
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-                logit = model(rgb, pri, clahe, pg)
-            loss = criterion(logit.float(), mask.float(), valid.float(), phi.float())
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            opt.step()
-            sched.step()
-            updates += 1
-            bs = rgb.shape[0]
-            ep_loss += float(loss.detach().item()) * bs
-            n_samples += bs
-
-        avg_loss = ep_loss / max(1, n_samples)
-        val_iou, val_dice = quick_v4_val_iou(model, val_photos, dev, threshold=args.threshold)
-        if val_iou > best_iou:
-            best_iou = val_iou
-            best_ep = ep
-            torch.save({
-                "model_state": model.state_dict(),
-                "epoch": ep,
-                "val_iou": val_iou,
-                "variant": args.variant,
-                "use_clahe": not args.no_clahe,
-            }, train_dir / "best.pt")
-
-        rec = {
-            "epoch": ep,
-            "updates": updates,
-            "train_loss": avg_loss,
-            "val_photo_macro_iou": val_iou,
-            "val_photo_macro_dice": val_dice,
-            "best_epoch": best_ep,
-            "gates": model.gate_summary(),
-        }
-        history.append(rec)
-        (train_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-        # Exact line format parsed by run_experiments_pycharm.py
-        print(
-            f"epoch {ep}/{args.epochs} | updates {updates} | "
-            f"train loss {avg_loss:.5f} | val photo macro IoU {val_iou:.5f} | best epoch {best_ep}",
-            flush=True,
-        )
-
-    elapsed = time.monotonic() - t_start
-    peak_vram_gb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 3)) if dev.type == "cuda" else 0.0
-    run_meta = {
-        "variant": args.variant,
-        "use_clahe": not args.no_clahe,
-        "loss": args.loss,
-        "seed": args.seed,
-        "epochs_completed": args.epochs,
-        "best_epoch": best_ep,
-        "best_val_photo_macro_iou_notta": best_iou,
-        "elapsed_seconds": elapsed,
-        "peak_vram_gb": round(peak_vram_gb, 3),
-        "trainable_params": n_params,
-        "gates_final": model.gate_summary(),
-        "stage1_ckpt": str(args.stage1_ckpt),
-        "mask_fingerprint": compute_mask_fingerprint(args.mask_root),
-        "status": "complete",
-    }
-    (train_dir / "run.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(
-        f"[v4] Training complete in {elapsed:.1f}s ({elapsed / max(1, args.epochs):.2f}s/ep) "
-        f"| peak VRAM = {peak_vram_gb:.2f} GB | best_ep = {best_ep} | gates = {run_meta['gates_final']}",
-        flush=True,
-    )
-
-    # --- Full Native-Resolution 4x TTA Evaluation ---
-    print(f"[v4] Running full native-resolution val prediction (best_ep={best_ep}, 4x TTA)...", flush=True)
-    ckpt = torch.load(train_dir / "best.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(ckpt["model_state"])
-    model.eval()
-
-    prob_local = {ph["source_id"]: predict_v4_photo(model, ph, dev, use_tta=True) for ph in val_photos}
-
-    # 1. Official standalone Stage-2 eval @ args.threshold (0.50) via UNMODIFIED evaluate_stitched_v2.py
-    pred_csv = export_canonical_val_predictions(prob_local, val_photos, out_root / "predict")
-    ev_local = run_stitched_eval(
-        pred_csv, out_root / "eval",
-        args.source_root, args.records, args.mask_root, args.cache_root, args.threshold,
-    )
-    print("[v4] " + _brief(ev_local, f"LOCAL_ONLY thr={args.threshold:.2f}"), flush=True)
-
-    # 2. Zero-disk-write in-RAM threshold sweep on standalone Stage-2 + Decoupled Whole+Local Fusion
-    gt_skels = {ph["source_id"]: skeletonize(ph["mask_orig"] > 0) for ph in val_photos}
-    best_loc_thr, loc_curve = inram_calibrate_threshold(prob_local, val_photos, gt_skels)
-    print(
-        f"[v4] [LOCAL_CAL best_thr={best_loc_thr['threshold']:.2f}] "
-        f"MacIoU={best_loc_thr['macro_iou']:.4f} CL0.5={best_loc_thr['cl_05pct']:.4f} "
-        f"CL1.0_Mac={best_loc_thr['cl_10pct_macro']:.4f} CL1.0_Mic={best_loc_thr['cl_10pct_micro']:.4f}",
-        flush=True,
-    )
-
-    # 3. Decoupled Whole (Stage-1) + Local (Stage-2) Fusion -> official evaluate_stitched_v2.py!
-    w_g = float(args.fusion_global_weight)
-    prob_fused = {
-        ph["source_id"]: np.clip(w_g * ph["_v4"]["pg_native"] + (1.0 - w_g) * prob_local[ph["source_id"]], 0.0, 1.0).astype(np.float32)
-        for ph in val_photos
-    }
-    best_fus_thr, fus_curve = inram_calibrate_threshold(prob_fused, val_photos, gt_skels)
-
-    # Write temporary predict_fused, run UNMODIFIED evaluate_stitched_v2.py at BOTH 0.50 and best_val_thr, then clean predict_fused to save 175 MB!
-    tmp_pred_fused = out_root / "_tmp_predict_fused"
-    fus_csv = export_canonical_val_predictions(prob_fused, val_photos, tmp_pred_fused)
-    ev_fus_50 = run_stitched_eval(
-        fus_csv, out_root / "eval_fused_050",
-        args.source_root, args.records, args.mask_root, args.cache_root, 0.50,
-    )
-    # Remove duplicate per_photo rasters in eval_fused_050 (kept in eval_fused_cal) to save ~95 MB/run
-    shutil.rmtree(out_root / "eval_fused_050" / "per_photo", ignore_errors=True)
-    print("[v4] " + _brief(ev_fus_50, f"FUSED(wG={w_g:.2f}) thr=0.50"), flush=True)
-
-    cal_thr = float(best_fus_thr["threshold"])
-    ev_fus_cal = run_stitched_eval(
-        fus_csv, out_root / "eval_fused_cal",
-        args.source_root, args.records, args.mask_root, args.cache_root, cal_thr,
-    )
-    print("[v4] " + _brief(ev_fus_cal, f"FUSED(wG={w_g:.2f}) cal_thr={cal_thr:.2f}"), flush=True)
-    shutil.rmtree(tmp_pred_fused, ignore_errors=True)
-
-    cal_report = {
-        "fusion_global_weight": w_g,
-        "local_best_thr": best_loc_thr,
-        "local_curve": loc_curve,
-        "fused_best_thr": best_fus_thr,
-        "fused_curve": fus_curve,
-    }
-    (out_root / "val_calibration_summary.json").write_text(json.dumps(cal_report, indent=2), encoding="utf-8")
-    return ev_fus_cal
-
-
-def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--variant", choices=V4_VARIANTS, required=True)
-    p.add_argument("--output-dir", type=Path, required=True)
-    p.add_argument("--stage1-ckpt", type=Path, default=DEFAULT_STAGE1_CKPT)
-    p.add_argument("--stage1-cache-dir", type=Path, default=None)
-    p.add_argument("--source-root", type=Path, default=SOURCE_DEFAULT)
-    p.add_argument("--records", type=Path, default=RECORDS_DEFAULT)
-    p.add_argument("--mask-root", type=Path, default=MASK_DEFAULT)
-    p.add_argument("--cache-root", type=Path, default=CACHE_DEFAULT)
-    p.add_argument("--no-clahe", action="store_true")
-    p.add_argument("--loss", default="wbce_dice_sdm")
-    p.add_argument("--pos-weight", type=float, default=3.5)
-    p.add_argument("--boundary-weight", type=float, default=0.15)
-    p.add_argument("--cldice-weight", type=float, default=0.20)
-    p.add_argument("--epochs", type=int, default=50)
-    p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument("--samples-per-photo", type=int, default=6)
-    p.add_argument("--canon-max-long", type=int, default=1536)
-    p.add_argument("--whole-size", type=int, default=1024)
-    p.add_argument("--prior-dropout", type=float, default=0.20)
-    p.add_argument("--global-dropout", type=float, default=0.30)
-    p.add_argument("--fusion-global-weight", type=float, default=0.45)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--grad-clip", type=float, default=5.0)
-    p.add_argument("--threshold", type=float, default=0.50)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    return p.parse_args(argv)
-
-
-if __name__ == "__main__":
-    run_v4_experiment(parse_args())

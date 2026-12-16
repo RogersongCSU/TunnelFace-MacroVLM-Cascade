@@ -5,7 +5,7 @@ Memory-safe (<3 GB RAM peak even on 50 MP GeoCrack & 743-image S2DS) via:
   - Compact float16 <=256px spatial prior tensors (32x less RAM; bilinearly upsampled to decoder 1/16..1/4)
   - On-the-fly physically consistent CLAHE & OpenCV-SIMD signed distance maps
 
-Supports 4 benchmarks under strict zero-leakage, native-resolution protocols:
+Supports 4 benchmarks with native-resolution evaluation:
   1. tunnel_face : Multi-tunnel excavation faces (train 58 / val 18 / locked test 19)
   2. deepcrack   : Public DeepCrack benchmark (270 train / 30 val / locked 237 test, 544x384)
   3. geocrack    : Public GeoCrack Nature Scientific Data (49 full-res 12-50MP outcrops, site-grouped split)
@@ -122,6 +122,10 @@ def _load_manifest_records(manifest_csv: Path) -> list[dict]:
     records: list[dict] = []
     with manifest_csv.open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
+            for key in ("image_path", "mask_path", "prior_path", "multiclass_mask_path"):
+                value = (r.get(key) or "").strip()
+                if value:
+                    r[key] = str((manifest_csv.parent / value).resolve())
             with Image.open(r["image_path"]) as im:
                 ow, oh = im.size
             records.append({
@@ -830,30 +834,11 @@ def eval_compact_probs_native(
 # Benchmark Loaders
 # =============================================================================
 def prepare_deepcrack_manifests() -> Path:
-    # If prepare_open_benchmarks.py already built manifests, reuse them directly.
-    dc_root = OPEN_BENCH_ROOT / "DeepCrack"
+    # Always use the supplied fixed split, even when prepare was skipped.
     out_dir = CACIE_OUT_ROOT / "manifests/deepcrack"
-    if (out_dir / "manifest_test.csv").is_file():
-        return out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    train_imgs = sorted((dc_root / "train_img").glob("*"))
-    groups: dict[str, list[Path]] = {}
-    for p in train_imgs:
-        groups.setdefault(p.stem.split("-")[0], []).append(p)
-    grp_keys = sorted(groups.keys())
-    random.Random(42).shuffle(grp_keys)
-    val_imgs, tr_imgs = [], []
-    for gk in grp_keys:
-        (val_imgs if len(val_imgs) < 30 else tr_imgs).extend(groups[gk])
-    test_imgs = sorted((dc_root / "test_img").glob("*"))
-    for sp, imgs, ldir in (("train", sorted(tr_imgs), dc_root / "train_lab"),
-                           ("val", sorted(val_imgs), dc_root / "train_lab"),
-                           ("test", test_imgs, dc_root / "test_lab")):
-        with (out_dir / f"manifest_{sp}.csv").open("w", encoding="utf-8", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["sample_id", "source_project", "image_path", "mask_path", "prior_path"])
-            for ip in imgs:
-                w.writerow([ip.stem, "DeepCrack", str(ip), str(ldir / f"{ip.stem}.png"), ""])
+    if not all((out_dir / f"manifest_{part}.csv").is_file() for part in ("train", "val", "test")):
+        from prepare_open_benchmarks import DEFAULT_SPLITS_DIR, prepare_deepcrack
+        prepare_deepcrack(OPEN_BENCH_ROOT.resolve(), CACIE_OUT_ROOT.resolve(), DEFAULT_SPLITS_DIR)
     return out_dir
 
 
@@ -1255,6 +1240,13 @@ def run_efficiency_profile() -> dict:
 
 def run_benchmark_suite(benchmark: str, variants: list[str], seed: int = 42, skip_if_done: bool = True) -> None:
     tr, va, te, cfg = load_benchmark_data(benchmark)
+    needs_prior = {"swin_base_whole_vlm", "hetero_cascade_vlm", "vlm_hardcrop_cnxv2"}
+    if needs_prior.intersection(variants):
+        if not cfg["use_vlm"]:
+            raise ValueError("Use hetero_cascade_noprior for the DeepCrack protocol.")
+        if any(not row.get("prior_path") or not Path(row["prior_path"]).is_file()
+               for group in (tr, va, te) for row in group):
+            raise FileNotFoundError("Missing Stage I priors. Build caches for every split before training VLM variants.")
     print(f"\n================ BENCHMARK: {benchmark} (train={len(tr)}, val={len(va)}, test={len(te)}) ================", flush=True)
     s1_variant = "swin_base_whole_vlm" if cfg["use_vlm"] else "swin_base_whole_rgb"
     results = []

@@ -2,10 +2,10 @@
 
 Example:
     python scripts/run_stage1_priors.py \
-        --input ./examples/images \
+        --input ./data/face.jpg \
         --output-dir ./outputs/priors \
-        --domain tunnel_face \
-        --sam2-checkpoint /path/to/sam2_hiera_large.pt
+        --domain tunnel_face --engine auto \
+        --sam2-checkpoint weights/sam2_hiera_large.pt
 """
 from __future__ import annotations
 

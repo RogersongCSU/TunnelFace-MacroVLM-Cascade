@@ -9,7 +9,7 @@ requiring private tunnel images or large downloaded checkpoints:
      non-rock dilution correction P21_rock, and EXACT uniform scale invariance (c=0.0025 vs c=4.0,
      max float diff <= 1e-15).
   4. Paired 10,000-iteration permutation significance test & closed-form 3D relief error bounds.
-  5. Canonical zero-leakage relative-path split manifests for GeoCrack (49), S2DS (743), DeepCrack (537).
+  5. Fixed relative-path split manifests for GeoCrack (49), S2DS (743), DeepCrack (537).
 """
 from __future__ import annotations
 
@@ -179,7 +179,7 @@ def check_stats_and_3d_bounds() -> None:
     rng = np.random.default_rng(0)
     b = rng.uniform(0.50, 0.70, size=50)
     a = b + 0.05 + rng.normal(0.0, 0.01, size=50)
-    res = eps.paired_bootstrap_and_perm(a, b, n_boot=2000, seed=42)
+    res = eps.paired_bootstrap_and_perm(a, b, n_boot=10000, seed=42)
     assert res["mean_diff"] > 0.04 and res["perm_p_two_sided"] < 0.01
 
     bounds = aud.compute_3d_relief_error_bounds()
@@ -217,7 +217,7 @@ def check_public_split_manifests() -> None:
                             f"Non-relative path in {fname}: {v!r}"
                         )
         assert counts == exp_counts, f"Split count mismatch in {fname}: got {counts}, expected {exp_counts}"
-    print("[PASS] 5/5 Canonical zero-leakage public split manifests verified (GeoCrack 49 / S2DS 743 / DeepCrack 537)")
+    print("[PASS] 5/5 Fixed public split manifests verified (GeoCrack 49 / S2DS 743 / DeepCrack 537)")
 
 
 def main() -> None:

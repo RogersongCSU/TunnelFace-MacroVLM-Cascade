@@ -43,6 +43,8 @@ def paired_bootstrap_and_perm(
     b_arr = np.asarray(b, dtype=np.float64)
     if a_arr.shape != b_arr.shape or a_arr.ndim != 1 or len(a_arr) == 0:
         raise ValueError("Inputs must be non-empty 1D arrays of identical length")
+    if n_boot < 1 or not (np.isfinite(a_arr).all() and np.isfinite(b_arr).all()):
+        raise ValueError("Provide finite paired values and a positive resampling count")
     diff = a_arr - b_arr
     n = len(diff)
     obs = float(diff.mean())
@@ -125,18 +127,32 @@ def compare_per_photo_json(
     json_a: Path,
     json_b: Path,
     *,
-    metric: str = "binary_miou",
+    metric: str = "miou",
     n_boot: int = 10000,
     seed: int = 42,
 ) -> dict:
     """Compare two `per_photo_test_cal.json` files produced by `run_cacie_benchmark.py`."""
-    rows_a = {r["source_id"]: r for r in json.loads(json_a.read_text(encoding="utf-8"))}
-    rows_b = {r["source_id"]: r for r in json.loads(json_b.read_text(encoding="utf-8"))}
-    common = sorted(set(rows_a) & set(rows_b))
-    if not common:
-        raise ValueError("No overlapping source_id entries between the two JSON files")
-    vals_a = np.array([float(rows_a[k][metric]) for k in common], dtype=np.float64)
-    vals_b = np.array([float(rows_b[k][metric]) for k in common], dtype=np.float64)
+    if metric == "binary_miou":
+        metric = "miou"
+
+    def read_scores(path: Path) -> dict[str, float]:
+        scores = {}
+        for row in json.loads(path.read_text(encoding="utf-8-sig")):
+            sid = str(row.get("source_id") or "").strip()
+            if not sid or sid in scores:
+                raise ValueError(f"Missing or duplicate source_id in {path.name}: {sid!r}")
+            key = "binary_miou" if metric == "miou" and "miou" not in row else metric
+            if key not in row or row[key] is None:
+                raise ValueError(f"Missing metric {metric!r} for {sid!r} in {path.name}")
+            scores[sid] = float(row[key])
+        return scores
+
+    rows_a, rows_b = read_scores(json_a), read_scores(json_b)
+    if not rows_a or rows_a.keys() != rows_b.keys():
+        raise ValueError("Paired tests require identical, non-empty sets of source_id values")
+    common = sorted(rows_a)
+    vals_a = np.array([rows_a[k] for k in common], dtype=np.float64)
+    vals_b = np.array([rows_b[k] for k in common], dtype=np.float64)
     res = paired_bootstrap_and_perm(vals_a, vals_b, n_boot=n_boot, seed=seed)
     res["metric"] = metric
     res["mean_a"] = round(float(vals_a.mean()), 5)
@@ -148,7 +164,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Paired permutation & bootstrap significance test between two runs.")
     ap.add_argument("--json-a", type=Path, required=True, help="Proposed model per_photo_test_cal.json.")
     ap.add_argument("--json-b", type=Path, required=True, help="Baseline model per_photo_test_cal.json.")
-    ap.add_argument("--metric", default="binary_miou", help="Metric key to compare (default: binary_miou).")
+    ap.add_argument("--metric", default="miou", help="Metric key to compare (default: miou, also accepts binary_miou).")
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)

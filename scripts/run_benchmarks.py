@@ -1,19 +1,19 @@
 """CLI Entrypoint: Prepare & Run Multi-Benchmark Training and Evaluation (GeoCrack, S2DS, DeepCrack).
 
 Examples:
-    # Step 1: Prepare manifests & Stage I priors from canonical zero-leakage splits
+    # Step 1: Prepare manifests & Stage I priors from fixed splits
     python scripts/run_benchmarks.py prepare \
         --dataset all \
         --data-root ./data/open_benchmarks \
         --output-root ./outputs/benchmarks \
-        --sam2-checkpoint /path/to/sam2_hiera_large.pt
+        --sam2-checkpoint weights/sam2_hiera_large.pt
 
     # Step 2: Train & evaluate proposed heterogeneous cascade + external SOTA baselines
     python scripts/run_benchmarks.py train \
         --benchmark s2ds \
         --data-root ./data/open_benchmarks \
         --output-root ./outputs/benchmarks \
-        --seed 42
+        --sam2-checkpoint weights/sam2_hiera_large.pt --seed 42
 """
 from __future__ import annotations
 

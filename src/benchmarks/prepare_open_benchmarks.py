@@ -1,6 +1,6 @@
-"""Prepare Zero-Leakage Manifests & Stage I VLM+SAM 2 Macro Spatial Priors for GeoCrack, S2DS, and DeepCrack.
+"""Prepare Fixed Manifests & Stage I VLM+SAM 2 Macro Spatial Priors for GeoCrack, S2DS, and DeepCrack.
 
-Reads the canonical zero-leakage relative split manifests from `splits/`:
+Reads the fixed relative split manifests from `splits/`:
   - splits/geocrack_splits.csv  : 31 train / 8 val / 10 test (49 rock outcrops, 12-50 MP)
   - splits/s2ds_splits.csv      : 563 train / 87 val / 93 test (743 concrete images, 1024x1024, 7-class GT clutter)
   - splits/deepcrack_splits.csv : 270 train / 30 val / 237 test (537 close-range crack images, 544x384)
@@ -159,8 +159,8 @@ def prepare_s2ds(
 ) -> None:
     s2_root = data_root / "S2DS"
     base = _locate_s2ds_base(s2_root)
-    bin_mask_root = s2_root / "binary_crack_masks"
-    cls_mask_root = s2_root / "class_id_masks"
+    bin_mask_root = output_root / "masks/s2ds" / "binary_crack_masks"
+    cls_mask_root = output_root / "masks/s2ds" / "class_id_masks"
 
     rows_all = _read_split_csv(splits_dir / "s2ds_splits.csv")
     splits: dict[str, list[dict]] = {"train": [], "val": [], "test": []}
@@ -284,6 +284,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-priors", action="store_true")
     args = ap.parse_args(argv)
+    args.data_root = args.data_root.resolve()
+    args.output_root = args.output_root.resolve()
 
     if args.dataset in ("geocrack", "all"):
         prepare_geocrack(
